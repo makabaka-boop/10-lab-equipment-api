@@ -369,6 +369,11 @@ func (a *app) submitApplication(w http.ResponseWriter, in map[string]any) {
 	if errSt != nil || studentID <= 0 {
 		errs = append(errs, "student_id must be a positive integer")
 	}
+	if actor == "" {
+		errs = append(errs, "actor is required")
+	} else if errSt == nil && studentID > 0 && actor != "s"+strconv.Itoa(studentID) {
+		errs = append(errs, "actor does not match student_id")
+	}
 	if errEq != nil || equipmentID <= 0 {
 		errs = append(errs, "equipment_id must be a positive integer")
 	}
@@ -493,6 +498,14 @@ func (a *app) approveApplication(w http.ResponseWriter, in map[string]any) {
 	}
 	if err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	// An application can remain pending across days. It must be revalidated at
+	// approval time so an already-expired borrow is never created.
+	expected, parseErr := time.Parse(dateLayout, expectedDate)
+	todayDate, _ := time.Parse(dateLayout, today())
+	if parseErr != nil || expected.Before(todayDate) {
+		write(w, 409, resp{Code: 409, Message: "expected_return_date_expired", Errors: []string{"expected_return_date is earlier than approval date"}})
 		return
 	}
 
