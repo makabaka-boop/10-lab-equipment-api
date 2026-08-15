@@ -27,7 +27,7 @@ const (
 )
 
 var resources = map[string]bool{"students": true, "categories": true, "equipment": true, "borrows": true, "inspection_logs": true}
-var actions = map[string]bool{"borrow_equipment": true, "return_equipment": true, "adjust_stock": true}
+var actions = map[string]bool{"borrow_equipment": true, "return_equipment": true, "mark_damaged": true, "adjust_stock": true}
 
 // 赔偿状态枚举：pending 待处理、confirmed 已确认、waived 已减免、completed 已完成
 var compStatuses = map[string]bool{"pending": true, "confirmed": true, "waived": true, "completed": true}

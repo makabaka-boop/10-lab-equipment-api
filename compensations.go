@@ -283,7 +283,7 @@ func (a *app) compUpdate(w http.ResponseWriter, r *http.Request, id int64) {
 }
 
 // compDelete 软删除赔偿记录，并写入审计（from_status 为原状态，to_status 为 deleted）。
-// DELETE 对任意状态（含 completed）均可执行——「已完成不可再次修改」仅限制 PATCH。
+// 已完成记录不可删除，和 PATCH 的不可变约束保持一致。
 func (a *app) compDelete(w http.ResponseWriter, r *http.Request, id int64) {
 	actor := r.URL.Query().Get("actor")
 	if actor == "" {
@@ -301,6 +301,9 @@ func (a *app) compDelete(w http.ResponseWriter, r *http.Request, id int64) {
 		}
 		if deletedAt != nil {
 			return errf(404, "not_found", ""), nil
+		}
+		if curStatus == "completed" {
+			return errf(409, "compensation_completed", "completed compensation cannot be modified"), nil
 		}
 		res, err := tx.Exec(`UPDATE damage_compensations SET deleted_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND deleted_at IS NULL`, time.Now().Format(time.RFC3339), id)
 		if err != nil {
