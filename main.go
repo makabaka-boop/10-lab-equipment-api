@@ -29,10 +29,13 @@ var seeds = []string{"测量工具", "电子器材", "安全防护"}
 
 type app struct{ db *sql.DB }
 type resp struct {
-	Code    int      `json:"code"`
-	Message string   `json:"message"`
-	Data    any      `json:"data,omitempty"`
-	Errors  []string `json:"errors,omitempty"`
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+	// Maintenance is kept outside data so the original stats data array remains
+	// compatible with existing clients.
+	Maintenance any      `json:"maintenance,omitempty"`
+	Errors      []string `json:"errors,omitempty"`
 }
 
 func main() {
@@ -326,13 +329,10 @@ func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
 		return
 	}
-	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{
-		"records_by_kind_status": byKind,
-		"maintenance": map[string]any{
-			"today_pending": todayPending,
-			"overdue":       overdue,
-			"by_category":   byCat,
-		},
+	write(w, 200, resp{Code: 0, Message: "ok", Data: byKind, Maintenance: map[string]any{
+		"today_pending": todayPending,
+		"overdue":       overdue,
+		"by_category":   byCat,
 	}})
 }
 
@@ -731,9 +731,17 @@ func (a *app) completePlan(w http.ResponseWriter, r *http.Request, id int) {
 	}
 	defer tx.Rollback()
 	var equipID, cycle int
-	var owner string
-	if err = tx.QueryRow(`SELECT mp.equipment_id,mp.cycle_days,mp.responsible_person FROM maintenance_plans mp JOIN records e ON e.id=mp.equipment_id AND e.kind='equipment' AND e.deleted_at IS NULL WHERE mp.id=? AND mp.enabled=1`, id).Scan(&equipID, &cycle, &owner); err != nil {
+	var owner, currentLast string
+	if err = tx.QueryRow(`SELECT mp.equipment_id,mp.cycle_days,mp.responsible_person,mp.last_maintenance_date FROM maintenance_plans mp JOIN records e ON e.id=mp.equipment_id AND e.kind='equipment' AND e.deleted_at IS NULL WHERE mp.id=? AND mp.enabled=1`, id).Scan(&equipID, &cycle, &owner, &currentLast); err != nil {
 		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	// A completion must never move the schedule backwards. Keep this check
+	// inside the transaction alongside the update to avoid racing completions.
+	currentDate, _ := time.Parse("2006-01-02", currentLast)
+	completionDate, _ := time.Parse("2006-01-02", dateStr)
+	if completionDate.Before(currentDate) {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"date must not be earlier than last_maintenance_date"}})
 		return
 	}
 	newLast := dateStr
