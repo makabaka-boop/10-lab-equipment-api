@@ -45,8 +45,10 @@ func TestActionFailures(t *testing.T) {
 	sid := seedStudent(t, a, "张三")
 	eid := seedEquipment(t, a, "万用表", 5)
 
-	// unknown action
-	expectCode(t, do(a, http.MethodPost, "/api/actions/mark_damaged", map[string]any{"actor": "a", "target_id": eid}), 404, 404)
+	// unknown action (mark_damaged is a real action and must succeed — use a truly
+	// unknown name to exercise the unknown_action path).
+	expectCode(t, do(a, http.MethodPost, "/api/actions/mark_damaged", map[string]any{"actor": "a", "target_id": eid}), 200, 0)
+	expectCode(t, do(a, http.MethodPost, "/api/actions/no_such_action", map[string]any{"actor": "a", "target_id": eid}), 404, 404)
 
 	// wrong method
 	expectCode(t, do(a, http.MethodGet, "/api/actions/borrow_equipment", nil), 405, 405)

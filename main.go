@@ -27,7 +27,10 @@ const (
 )
 
 var resources = map[string]bool{"students": true, "categories": true, "equipment": true, "borrows": true, "inspection_logs": true}
-var actions = map[string]bool{"borrow_equipment": true, "return_equipment": true, "adjust_stock": true}
+
+// mark_damaged 是迭代三之前就存在的动作（原仅记录审计日志并返回 {"code":0,"message":"done"}），
+// 不得从 allowlist 中移除，否则旧客户端调用会从成功响应退化为 unknown_action。
+var actions = map[string]bool{"borrow_equipment": true, "return_equipment": true, "mark_damaged": true, "adjust_stock": true}
 
 // 赔偿状态枚举：pending 待处理、confirmed 已确认、waived 已减免、completed 已完成
 var compStatuses = map[string]bool{"pending": true, "confirmed": true, "waived": true, "completed": true}

@@ -283,7 +283,9 @@ func (a *app) compUpdate(w http.ResponseWriter, r *http.Request, id int64) {
 }
 
 // compDelete 软删除赔偿记录，并写入审计（from_status 为原状态，to_status 为 deleted）。
-// DELETE 对任意状态（含 completed）均可执行——「已完成不可再次修改」仅限制 PATCH。
+// 「已完成赔偿记录不可再次修改」同时限制 PATCH 与 DELETE：completed 记录软删除会使
+// 记录从详情/列表/赔偿统计中消失，属修改行为，故同样以 409 compensation_completed 拒绝；
+// UPDATE 带 status!='completed' 守卫，防止读取后被并发置为 completed 的记录被删除。
 func (a *app) compDelete(w http.ResponseWriter, r *http.Request, id int64) {
 	actor := r.URL.Query().Get("actor")
 	if actor == "" {
@@ -302,7 +304,15 @@ func (a *app) compDelete(w http.ResponseWriter, r *http.Request, id int64) {
 		if deletedAt != nil {
 			return errf(404, "not_found", ""), nil
 		}
-		res, err := tx.Exec(`UPDATE damage_compensations SET deleted_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND deleted_at IS NULL`, time.Now().Format(time.RFC3339), id)
+		if curStatus == "completed" {
+			// 「已完成赔偿记录不可再次修改」：DELETE 软删除会改变记录可见性（从详情、
+			// 列表、赔偿统计中消失），与 PATCH 同属修改，故对 completed 一并拒绝，
+			// 返回与 PATCH 相同的 409 compensation_completed。
+			return errf(409, "compensation_completed", "completed compensation cannot be modified"), nil
+		}
+		// 守卫 status!='completed' 防止并发完成：若记录在读取后被并发置为 completed，
+		// 本次软删除影响 0 行，按 completed 不可修改处理。
+		res, err := tx.Exec(`UPDATE damage_compensations SET deleted_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND deleted_at IS NULL AND status!='completed'`, time.Now().Format(time.RFC3339), id)
 		if err != nil {
 			return nil, err
 		}
@@ -311,6 +321,22 @@ func (a *app) compDelete(w http.ResponseWriter, r *http.Request, id int64) {
 			return nil, err
 		}
 		if n == 0 {
+			// 0 行：记录在读取后被并发软删除或并发置为 completed。重新读取以区分两者，
+			// 避免把「已删除」误报为 completed，或把「已 completed」误报为 not_found。
+			var cur2 string
+			var del2 *string
+			if err := tx.QueryRow(`SELECT status,deleted_at FROM damage_compensations WHERE id=?`, id).Scan(&cur2, &del2); err != nil {
+				if err == sql.ErrNoRows {
+					return errf(404, "not_found", ""), nil
+				}
+				return nil, err
+			}
+			if del2 != nil {
+				return errf(404, "not_found", ""), nil
+			}
+			if cur2 == "completed" {
+				return errf(409, "compensation_completed", "compensation no longer modifiable"), nil
+			}
 			return errf(404, "not_found", ""), nil
 		}
 		auditNote, _ := json.Marshal(map[string]string{"from_status": curStatus, "to_status": "deleted"})

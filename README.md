@@ -6,10 +6,10 @@
 
 - 新表 `damage_compensations`：关联 `records(kind='borrows')` 借用单，字段含 `student_id / equipment_id / return_date / amount / status(pending|confirmed|waived|completed) / processing_note / responsible_confirmer / deleted_at / created_at / updated_at`；数据库约束 `amount >= 0`、`status` 枚举；同一借用单最多一条未删除赔偿（`borrow_id` 上的部分唯一索引）。
 - 赔偿记录**仅在损坏/丢失归还时由 `return_equipment` 动作创建**，不提供独立创建接口。
-- `GET /api/compensations` 分页列表，支持按 `student_id / equipment_id / status / return_date` 等筛选（非法筛选值返回 400，而非忽略）；`GET /api/compensations/{id}`；`PATCH /api/compensations/{id}` 修改金额/状态/处理备注/责任确认人；`DELETE /api/compensations/{id}` 软删除。处理备注按 Unicode 字符计最多 300；`completed` 记录拒绝任何 PATCH，但 DELETE 软删除仍可执行；PATCH 空请求体或无可修改字段时返回 400；列表与详情默认隐藏软删除记录。
+- `GET /api/compensations` 分页列表，支持按 `student_id / equipment_id / status / return_date` 等筛选（非法筛选值返回 400，而非忽略）；`GET /api/compensations/{id}`；`PATCH /api/compensations/{id}` 修改金额/状态/处理备注/责任确认人；`DELETE /api/compensations/{id}` 软删除。处理备注按 Unicode 字符计最多 300；`completed` 记录拒绝任何 PATCH，DELETE 软删除同样被拒（409 `compensation_completed`），以保持「已完成赔偿记录不可再次修改」的不可变约束——软删除会使记录从详情/列表/赔偿统计中消失，属修改行为；PATCH 空请求体或无可修改字段时返回 400；列表与详情默认隐藏软删除记录。
 - `GET /api/borrows/{id}` 详情扩展，展示通用借用 payload 及关联的未删除赔偿记录。
-- 补全既有动作 `borrow_equipment` / `return_equipment` / `adjust_stock`，三者成功响应统一为 `{"code":0,"message":"done"}`，不含 `data` 字段；失败仍为统一响应格式。
-- 所有赔偿状态创建与变化写 `audit_logs`，`note` 中明确 `from_status / to_status`；软删除也审计；状态更新并发安全（事务内带 `status!='completed'` 守卫）。`completed` 仅阻止 PATCH 修改；DELETE 软删除对任意状态（含 `completed`）均可执行，与「已完成不可再次修改」语义一致（修改受限，归档不受限）。
+- 补全既有动作 `borrow_equipment` / `return_equipment` / `adjust_stock`，三者成功响应统一为 `{"code":0,"message":"done"}`，不含 `data` 字段；失败仍为统一响应格式。`mark_damaged` 为迭代三之前就存在的动作（仅记录审计日志并返回 `{"code":0,"message":"done"}`），保留在动作 allowlist 中以兼容旧客户端。
+- 所有赔偿状态创建与变化写 `audit_logs`，`note` 中明确 `from_status / to_status`；软删除也审计；状态更新与软删除均并发安全（事务内带 `status!='completed'` 守卫）。`completed` 同时阻止 PATCH 与 DELETE：软删除会使记录从详情/列表/赔偿统计中消失，与「已完成赔偿记录不可再次修改」的不可变约束冲突，故对 `completed` 一并返回 409 `compensation_completed`。
 - `GET /api/stats` 在原 `records` 分类计数基础上新增 `pending_compensations / compensation_amount_total / damage_rate`。
 - 所有归还 + 赔偿 + 库存更新在**同一个 SQLite 事务**内完成；赔偿字段非法则整个归还回滚。
 
@@ -100,7 +100,7 @@ curl -s -X POST http://localhost:8115/api/actions/adjust_stock -H 'Content-Type:
 
 ### 4. 修改赔偿状态 / 字段
 
-`PATCH /api/compensations/{id}` 可修改 `amount / status / processing_note / responsible_confirmer`。`completed` 记录拒绝任何 PATCH；空请求体或无可修改字段返回 400。状态变化写入审计，`note` 记录 `from_status / to_status`。`DELETE` 软删除对任意状态（含 `completed`）均可执行——「已完成不可再次修改」仅限制 PATCH，不阻止归档。
+`PATCH /api/compensations/{id}` 可修改 `amount / status / processing_note / responsible_confirmer`。`completed` 记录拒绝任何 PATCH；空请求体或无可修改字段返回 400。状态变化写入审计，`note` 记录 `from_status / to_status`。`DELETE` 软删除同样受 `completed` 不可变约束限制：对 `completed` 记录执行 DELETE 返回 409 `compensation_completed`（软删除会使记录从详情/列表/赔偿统计中消失，属修改行为）；非 `completed` 记录仍可软删除。
 
 ```bash
 # 确认
@@ -113,7 +113,11 @@ curl -s -X PATCH http://localhost:8115/api/compensations/<compensation_id> -H 'C
   -d '{"actor":"admin","status":"completed"}'
 # => {"code":0,"message":"updated"}
 
-# 软删除
+# 完结后 DELETE 被拒（不可变）
+curl -s -X DELETE 'http://localhost:8115/api/compensations/<compensation_id>?actor=admin'
+# => {"code":409,"message":"compensation_completed","errors":["completed compensation cannot be modified"]}
+
+# 非 completed 记录可软删除
 curl -s -X DELETE 'http://localhost:8115/api/compensations/<compensation_id>?actor=admin'
 # => {"code":0,"message":"deleted"}
 ```

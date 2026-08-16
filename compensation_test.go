@@ -22,7 +22,7 @@ func makeComp(t *testing.T, a *app, amount float64) int64 {
 }
 
 // req 5: audit covers create, confirmed/waived/completed, soft-delete; note parseable
-// with from_status/to_status.
+// with from_status/to_status. completed 记录不可软删除，故软删除审计在非 completed 记录上验证。
 func TestAuditCoverage(t *testing.T) {
 	a := newTestApp(t)
 	cid := makeComp(t, a, 100)
@@ -39,14 +39,14 @@ func TestAuditCoverage(t *testing.T) {
 	expectCode(t, patchComp(a, cid, map[string]any{"status": "waived"}), 200, 0)
 	// completed
 	expectCode(t, patchComp(a, cid, map[string]any{"status": "completed"}), 200, 0)
-	// soft delete
-	expectCode(t, deleteComp(a, cid, "admin"), 200, 0)
+	// completed 记录不可软删除（不可变性约束同样限制 DELETE）——必须 409，且不写审计
+	expectCode(t, deleteComp(a, cid, "admin"), 409, 409)
 
 	notes = auditNotes(t, a, cid)
 	// expect: create(pending), status(pending->confirmed), status(confirmed->waived),
-	// status(waived->completed), delete(completed->deleted)
-	if len(notes) != 5 {
-		t.Fatalf("expected 5 audit notes, got %d: %v", len(notes), notes)
+	// status(waived->completed) — 被拒的 DELETE 不产生审计
+	if len(notes) != 4 {
+		t.Fatalf("expected 4 audit notes, got %d: %v", len(notes), notes)
 	}
 	if !parseAuditHas(t, notes[1], "pending", "confirmed") {
 		t.Fatalf("note[1] invalid: %s", notes[1])
@@ -57,8 +57,13 @@ func TestAuditCoverage(t *testing.T) {
 	if !parseAuditHas(t, notes[3], "waived", "completed") {
 		t.Fatalf("note[3] invalid: %s", notes[3])
 	}
-	if !parseAuditHas(t, notes[4], "completed", "deleted") {
-		t.Fatalf("note[4] invalid: %s", notes[4])
+
+	// 软删除审计格式在非 completed 记录上验证：from_status -> "deleted"
+	cid2 := makeComp(t, a, 50)
+	expectCode(t, deleteComp(a, cid2, "admin"), 200, 0)
+	notes2 := auditNotes(t, a, cid2)
+	if len(notes2) != 2 || !parseAuditHas(t, notes2[0], "", "pending") || !parseAuditHas(t, notes2[1], "pending", "deleted") {
+		t.Fatalf("cid2 audit notes invalid: %v", notes2)
 	}
 }
 
@@ -474,17 +479,29 @@ func TestNoDuplicateCompViaAPI(t *testing.T) {
 	}
 }
 
-// req 12: completed compensation allows DELETE (soft delete) even though PATCH is blocked.
-func TestCompletedAllowsDelete(t *testing.T) {
+// req 12: completed compensation is immutable — both PATCH and DELETE (soft delete) are
+// blocked. DELETE would make the record vanish from detail/list/stats, violating the
+// 「已完成赔偿记录不可再次修改」 constraint; it must be rejected with the same 409 as PATCH.
+func TestCompletedBlocksDelete(t *testing.T) {
 	a := newTestApp(t)
 	cid := makeComp(t, a, 40)
 	expectCode(t, patchComp(a, cid, map[string]any{"status": "completed"}), 200, 0)
 	// PATCH blocked
 	expectCode(t, patchComp(a, cid, map[string]any{"amount": 1}), 409, 409)
-	// DELETE allowed
-	expectCode(t, deleteComp(a, cid, "admin"), 200, 0)
-	// now hidden
-	expectCode(t, getComp(a, cid), 404, 404)
+	// DELETE blocked (not 200) — completed is immutable
+	expectCode(t, deleteComp(a, cid, "admin"), 409, 409)
+	if msg := messageOf(t, deleteComp(a, cid, "admin")); msg != "compensation_completed" {
+		t.Fatalf("delete completed message=%q want compensation_completed", msg)
+	}
+	// still visible, not soft-deleted
+	expectCode(t, getComp(a, cid), 200, 0)
+	var deletedAt *string
+	if err := a.db.QueryRow(`SELECT deleted_at FROM damage_compensations WHERE id=?`, cid).Scan(&deletedAt); err != nil {
+		t.Fatalf("row missing: %v", err)
+	}
+	if deletedAt != nil {
+		t.Fatalf("completed comp was soft-deleted")
+	}
 }
 
 // req 11: compensations id must be a number; non-numeric id -> 400.
