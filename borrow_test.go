@@ -665,6 +665,68 @@ func TestApproveDisabledStudent(t *testing.T) {
 	}
 }
 
+// TestSubmitActorMustMatchStudent verifies that the submit caller must identify
+// themselves as the student named in student_id. An empty actor is rejected, and a
+// forged actor that does not match the student_id is rejected, so applications
+// cannot be created under a false identity and audit logs record the real applicant.
+func TestSubmitActorMustMatchStudent(t *testing.T) {
+	a := newTestApp(t)
+	sid, eid := seedStudentEquipment(t, a, 8)
+
+	base := func(actor string) string {
+		return `{"actor":"` + actor + `","student_id":` + strconv.Itoa(sid) + `,"equipment_id":` + strconv.Itoa(eid) + `,"quantity":1,"purpose":"课程实验","expected_return_date":"` + todayPlus(1) + `"}`
+	}
+
+	// Empty actor must be rejected.
+	if rr := do(a, "borrow_equipment", base("")); rr.Code != 400 {
+		t.Fatalf("empty actor should be 400: %d %s", rr.Code, rr.Body.String())
+	}
+	// Forged actor that does not match student_id must be rejected.
+	if rr := do(a, "borrow_equipment", base("s999")); rr.Code != 400 {
+		t.Fatalf("mismatched actor should be 400: %d %s", rr.Code, rr.Body.String())
+	}
+	// A different student's actor must not be able to impersonate this student.
+	sid2, _ := seedSecondStudent(t, a)
+	if rr := do(a, "borrow_equipment", base(studentActor(sid2))); rr.Code != 400 {
+		t.Fatalf("another student's actor should be 400: %d %s", rr.Code, rr.Body.String())
+	}
+	// Matching actor for the named student is accepted.
+	if rr := submitApp(a, sid, eid, 1, todayPlus(1)); rr.Code != 200 {
+		t.Fatalf("matching actor should be accepted: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// TestApproveExpiredExpectedReturnDate verifies that a pending application whose
+// expected_return_date has fallen before the approval day (e.g. after crossing a
+// day boundary) cannot be approved, so no borrow record is created that is already
+// overdue at creation time. The approval day is simulated by backdating the stored
+// expected_return_date, since the server clock cannot be advanced in tests.
+func TestApproveExpiredExpectedReturnDate(t *testing.T) {
+	a := newTestApp(t)
+	sid, eid := seedStudentEquipment(t, a, 8)
+	// Submitted today with today as the return date: valid at submit time.
+	appID := submitAppExpectOK(t, a, sid, eid, 1, todayPlus(0))
+	// Simulate a day passing: the stored expected_return_date is now yesterday.
+	if _, err := a.db.Exec(`UPDATE borrow_applications SET expected_return_date=? WHERE id=?`, todayPlus(-1), appID); err != nil {
+		t.Fatal(err)
+	}
+
+	if rr := do(a, "approve_borrow", `{"approver":"admin","application_id":`+strconv.Itoa(appID)+`}`); rr.Code != 409 {
+		t.Fatalf("approve with expired expected_return_date should be 409: %d %s", rr.Code, rr.Body.String())
+	}
+	if status := appStatus(t, a, appID); status != "pending" {
+		t.Fatalf("app should remain pending, got %s", status)
+	}
+	if avail := stockAvailable(t, a, eid); avail != 8 {
+		t.Fatalf("stock should remain 8, got %d", avail)
+	}
+	var n int
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM borrow_records WHERE application_id=?`, appID).Scan(&n)
+	if n != 0 {
+		t.Fatalf("expected 0 borrow records, got %d", n)
+	}
+}
+
 // --- helpers ---
 
 func submitAppExpectOK(t *testing.T, a *app, studentID, equipmentID, quantity int, date string) int {

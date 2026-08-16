@@ -381,6 +381,13 @@ func (a *app) submitApplication(w http.ResponseWriter, in map[string]any) {
 	if errQty != nil || quantity <= 0 {
 		errs = append(errs, "quantity must be a positive integer")
 	}
+	// actor 必须为本人身份：非空且与 student_id 对应（"s"+student_id），
+	// 防止空值或伪造身份为他人创建申请，并保证审计日志记录真实申请人。
+	if actor == "" {
+		errs = append(errs, "actor is required")
+	} else if errSt == nil && studentID > 0 && actor != studentActorOf(studentID) {
+		errs = append(errs, "actor does not match student_id")
+	}
 	if len(errs) > 0 {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
 		return
@@ -493,6 +500,19 @@ func (a *app) approveApplication(w http.ResponseWriter, in map[string]any) {
 	}
 	if err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+
+	// 复核归还日期未过期：跨天后 expected_return_date 可能已早于审批当天，
+	// 此时不应通过，以免生成创建时即逾期的借用单。
+	ed, err := time.Parse(dateLayout, expectedDate)
+	if err != nil {
+		write(w, 409, resp{Code: 409, Message: "expected_return_date_passed", Errors: []string{"expected return date is earlier than today"}})
+		return
+	}
+	td, _ := time.Parse(dateLayout, today())
+	if ed.Before(td) {
+		write(w, 409, resp{Code: 409, Message: "expected_return_date_passed", Errors: []string{"expected return date is earlier than today"}})
 		return
 	}
 
@@ -963,6 +983,10 @@ func num(v any) int {
 	return n
 }
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
+
+// studentActorOf 是学生身份标识的约定："s"+student_id。
+// submitApplication 据此校验 actor 与 student_id 对应，避免伪造身份。
+func studentActorOf(studentID int) string { return "s" + strconv.Itoa(studentID) }
 
 // querySlice 执行查询并对每一行调用 scan；返回 Query/Scan/rows.Err 的第一个错误，避免 nil rows panic 与静默丢行。
 func (a *app) querySlice(query string, args []any, scan func(*sql.Rows) error) error {
